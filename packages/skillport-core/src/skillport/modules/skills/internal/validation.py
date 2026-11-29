@@ -152,6 +152,7 @@ def validate_skill_record(
     strict: bool = False,
     meta: dict | None = None,
     allow_xml_tags: bool = False,
+    allow_long_description: bool = False,
 ) -> list[ValidationIssue]:
     """Validate a skill dict; returns issue list.
 
@@ -163,7 +164,8 @@ def validate_skill_record(
         meta: Raw frontmatter dict from parse_frontmatter(). If provided,
               enables key existence checks (A1/A2). Used by add command.
         allow_xml_tags: If True, XML tag violations in name/description are
-                demoted to warnings. All other fatal rules stay fatal.
+                demoted to warnings.
+        allow_long_description: If True, skip the description length check.
 
     Returns:
         List of validation issues.
@@ -302,7 +304,7 @@ def validate_skill_record(
             )
 
     if description and desc_is_str:
-        if len(description) > DESCRIPTION_MAX_LENGTH:
+        if not allow_long_description and len(description) > DESCRIPTION_MAX_LENGTH:
             issues.append(
                 ValidationIssue(
                     severity="fatal",

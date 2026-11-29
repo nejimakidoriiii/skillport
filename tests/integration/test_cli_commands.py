@@ -1495,6 +1495,55 @@ class TestVendorFrontmatterWarningsCli:
         assert not (skills_env.skills_dir / "vendor-skill").exists()
 
 
+class TestAllowLongDescriptionCli:
+    @pytest.mark.parametrize(
+        ("length", "options", "accepted"),
+        [(1024, [], True), (1025, [], False), (1025, ["--allow-long-description"], True)],
+    )
+    def test_length_boundary(
+        self, skills_env: SkillsEnv, tmp_path: Path, length, options, accepted
+    ):
+        source = _create_skill(tmp_path / "src", "length-skill", "語" * length)
+        result = runner.invoke(app, ["add", str(source), "--no-keep-structure", "--json", *options])
+
+        installed = skills_env.skills_dir / source.name / "SKILL.md"
+        assert result.exit_code == (0 if accepted else 1), result.output
+        detail = json.loads(result.stdout)["details"][0]
+        if accepted:
+            assert detail["warnings"] == []
+            assert installed.read_bytes() == (source / "SKILL.md").read_bytes()
+        else:
+            assert "1025 chars (max 1024)" in detail["message"]
+            assert not installed.exists()
+
+    def test_keeps_xml_tags_fatal(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = _create_skill(tmp_path / "src", "xml-skill", "a" * 1025 + "<tag>")
+        result = runner.invoke(
+            app, ["add", str(source), "--allow-long-description", "--no-keep-structure", "--json"]
+        )
+
+        assert result.exit_code == 1, result.output
+        detail = json.loads(result.stdout)["details"][0]
+        assert "cannot contain XML tags" in detail["message"]
+        assert "(max 1024)" not in detail["message"]
+        assert not (skills_env.skills_dir / source.name).exists()
+
+    def test_bulk_directory_including_nested_zip(self, skills_env: SkillsEnv, tmp_path: Path):
+        import zipfile
+
+        source = tmp_path / "src"
+        _create_skill(source, "dir-skill", "a" * 1025)
+        archived = _create_skill(tmp_path, "zip-skill", "z" * 1025)
+        with zipfile.ZipFile(source / "archive.zip", "w") as archive:
+            archive.write(archived / "SKILL.md", "zip-skill/SKILL.md")
+        result = runner.invoke(
+            app, ["add", str(source), "--allow-long-description", "--no-keep-structure", "--json"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert set(json.loads(result.stdout)["added"]) == {"dir-skill", "zip-skill"}
+
+
 class TestAllowXmlTagsCli:
     """--allow-xml-tags demotes XML tag violations to warnings (order.md §6)."""
 

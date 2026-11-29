@@ -284,6 +284,7 @@ def _add_from_github_paths(
     namespace: str | None,
     allow_symlinks: bool = False,
     allow_xml_tags: bool = False,
+    allow_long_description: bool = False,
 ) -> "AddResult":  # noqa: F821
     """Add skills from GitHub shorthand with multiple paths.
 
@@ -374,6 +375,7 @@ def _add_from_github_paths(
                 pre_fetched_commit_sha=commit_sha,
                 allow_symlinks=allow_symlinks,
                 allow_xml_tags=allow_xml_tags,
+                allow_long_description=allow_long_description,
                 cleanup_pre_fetched_dir=False,
             )
             all_added.extend(result.added)
@@ -510,6 +512,11 @@ def add(
             "(dangerous; not persisted)"
         ),
     ),
+    allow_long_description: bool = typer.Option(
+        False,
+        "--allow-long-description",
+        help="Allow frontmatter descriptions longer than 1024 characters for this add",
+    ),
     json_output: bool = typer.Option(
         False,
         "--json",
@@ -542,6 +549,7 @@ def add(
                 namespace=namespace,
                 allow_symlinks=allow_symlinks,
                 allow_xml_tags=allow_xml_tags,
+                allow_long_description=allow_long_description,
             )
         else:
             # Route 2: Standard flow (URL, local, builtin, shorthand without paths)
@@ -568,6 +576,7 @@ def add(
                 pre_fetched_commit_sha=commit_sha,
                 allow_symlinks=allow_symlinks,
                 allow_xml_tags=allow_xml_tags,
+                allow_long_description=allow_long_description,
             )
 
         # Shared: Display result
