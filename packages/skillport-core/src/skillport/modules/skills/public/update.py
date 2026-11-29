@@ -175,17 +175,12 @@ def update_skill(
             success=False, skill_id=skill_id, message="Built-in skill cannot be updated"
         )
 
-    # The flag is transient: a skill containing symlinks (only installable with
-    # --allow-symlinks) is rejected again on every flagless update attempt
-    if not allow_symlinks:
-        try:
-            fail_on_symlinks(skill_path)
-        except ValueError as exc:
-            return UpdateResult(
-                success=False,
-                skill_id=skill_id,
-                message=f"{exc} (updating requires --allow-symlinks)",
-            )
+    if symlink_reason := _installed_tree_symlink_reason(skill_path, allow_symlinks=allow_symlinks):
+        return UpdateResult(
+            success=False,
+            skill_id=skill_id,
+            message=symlink_reason,
+        )
 
     ctx = UpdateContext(
         skill_id=skill_id,
@@ -203,6 +198,28 @@ def update_skill(
         )
 
     return handler(ctx)
+
+
+def _installed_tree_symlink_reason(skill_path: Path, *, allow_symlinks: bool) -> str | None:
+    pending = [skill_path]
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    candidate = Path(entry.path)
+                    if entry.is_symlink():
+                        if entry.name == "node_modules":
+                            return f"node_modules is a symlink: {candidate}"
+                        if not allow_symlinks:
+                            return (
+                                f"Symlinks are not allowed in skills: {candidate}"
+                                " (updating requires --allow-symlinks)"
+                            )
+                    elif entry.name != "node_modules" and entry.is_dir(follow_symlinks=False):
+                        pending.append(candidate)
+    except OSError as exc:
+        return f"Installed skill unreadable: {exc}"
+    return None
 
 
 def _installed_path_symlink_reason(skills_dir: Path, skill_path: Path) -> str | None:

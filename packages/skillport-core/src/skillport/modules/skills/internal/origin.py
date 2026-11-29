@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterator
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,6 +170,21 @@ def compute_content_hash(skill_path: Path) -> str:
     return hash_value
 
 
+def _iter_hash_paths(skill_path: Path) -> Iterator[Path]:
+    pending = [skill_path]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if entry.is_symlink():
+                    yield path
+                elif entry.is_dir(follow_symlinks=False):
+                    if entry.name != "node_modules":
+                        pending.append(path)
+                else:
+                    yield path
+
+
 def compute_content_hash_with_reason(skill_path: Path) -> tuple[str, str | None]:
     """Compute directory content hash with safeguards.
 
@@ -187,7 +203,13 @@ def compute_content_hash_with_reason(skill_path: Path) -> tuple[str, str | None]
     total_bytes = 0
     # Sort by posix-style relative path to match GitHub tree API ordering on all OSes
     # (Windows backslashes would otherwise produce different hashes)
-    for p in sorted(skill_path.rglob("*"), key=lambda p: p.relative_to(skill_path).as_posix()):
+    try:
+        paths = sorted(
+            _iter_hash_paths(skill_path), key=lambda p: p.relative_to(skill_path).as_posix()
+        )
+    except OSError:
+        return "", "unreadable"
+    for p in paths:
         if p.is_symlink():
             # Hash the link target string itself (Git blob semantics, matches
             # GitHub tree API mode 120000 blob SHAs); never follow the link

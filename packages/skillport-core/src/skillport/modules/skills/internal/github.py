@@ -521,6 +521,8 @@ def get_remote_tree_hash(parsed: ParsedGitHubURL, token: str | None, path: str) 
             continue
         if any(part in ("__pycache__", ".git") for part in parts):
             continue
+        if "node_modules" in parts[:-1]:
+            continue
         size = entry.get("size", 0) or 0
         total_bytes += size
         total_files += 1
