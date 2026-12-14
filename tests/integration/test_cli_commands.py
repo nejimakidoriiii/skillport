@@ -1543,9 +1543,229 @@ class TestAllowLongDescriptionCli:
         assert result.exit_code == 0, result.output
         assert set(json.loads(result.stdout)["added"]) == {"dir-skill", "zip-skill"}
 
+    def test_github_multiple_paths_allow_long_description(
+        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
+    ):
+        from types import SimpleNamespace
 
-class TestAllowXmlTagsCli:
-    """--allow-xml-tags demotes XML tag violations to warnings (order.md §6)."""
+        from skillport.interfaces.cli.commands import add as add_cli_module
+
+        prepared = tmp_path / "github"
+        for path, name in (("first", "skill-one"), ("second", "skill-two")):
+            _create_skill(prepared / path, name, "a" * 1025)
+        monkeypatch.setattr(
+            add_cli_module,
+            "fetch_github_source_with_info",
+            lambda url, allow_symlinks=False: SimpleNamespace(
+                extracted_path=prepared, commit_sha="abc1234"
+            ),
+        )
+        monkeypatch.setattr(
+            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
+        )
+
+        result = runner.invoke(
+            app,
+            [
+                "add",
+                "user/repo",
+                "first",
+                "second",
+                "--allow-long-description",
+                "--no-keep-structure",
+                "--yes",
+                "--json",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert set(json.loads(result.stdout)["added"]) == {"skill-one", "skill-two"}
+        for name in ("skill-one", "skill-two"):
+            assert (skills_env.skills_dir / name / "SKILL.md").exists()
+
+
+class TestXmlTagRollback:
+    def test_removed_option_is_rejected(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = _create_skill(tmp_path / "source", "valid-skill")
+
+        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"])
+
+        assert result.exit_code == 2
+        assert not (skills_env.skills_dir / "valid-skill").exists()
+
+    def test_description_xml_is_fatal(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = _create_skill(tmp_path / "source", "xml-skill", '"Use <person>"')
+
+        result = runner.invoke(app, ["add", str(source), "--no-keep-structure", "--json"])
+
+        assert result.exit_code == 1, result.output
+        detail = json.loads(result.stdout)["details"][0]
+        assert detail["success"] is False
+        assert "cannot contain XML tags" in detail["message"]
+        assert not (skills_env.skills_dir / "xml-skill").exists()
+
+
+class TestAddMarkupNames:
+    @staticmethod
+    def _assert_rejection(output: str, name: str, reason: str, summary: str):
+        lines = output.splitlines()
+        detail = next(line for line in lines if f"Skipped '{name}'" in line)
+        aggregate = next(line for line in lines if line.startswith(summary))
+        assert reason in detail
+        assert reason in aggregate
+
+    def test_interactive_valid_name(self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch):
+        from skillport.interfaces.cli.commands import add as add_cli_module
+
+        source = _create_skill(tmp_path / "source", "valid-skill")
+        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
+        result = runner.invoke(app, ["add", str(source)], input="1\n")
+
+        assert result.exit_code == 0, result.output
+        assert "Found 1 skill(s): valid-skill" in result.stdout
+        assert "[/bold]" not in result.stdout
+        assert (skills_env.skills_dir / "valid-skill" / "SKILL.md").exists()
+
+    def test_markup_in_frontmatter_key(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = _create_skill(tmp_path / "source", "valid-skill")
+        (source / "SKILL.md").write_text(
+            '---\nname: valid-skill\ndescription: Plain text\n"[/bold]": value\n---\nbody\n',
+            encoding="utf-8",
+        )
+        result = runner.invoke(
+            app, ["add", str(source), "--no-keep-structure"], env={"COLUMNS": "200"}
+        )
+
+        assert result.exit_code == 1, result.output
+        self._assert_rejection(result.stdout, "valid-skill", "[/bold]", "Error:")
+        assert not (skills_env.skills_dir / "valid-skill").exists()
+
+    def test_markup_name_json(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = _create_skill(tmp_path / "source", "bad-skill")
+        (source / "SKILL.md").write_text(
+            '---\nname: "[/bold]"\ndescription: Plain text\n---\nbody\n', encoding="utf-8"
+        )
+        result = runner.invoke(app, ["add", str(source), "--no-keep-structure", "--json"])
+
+        assert result.exit_code == 1, result.output
+        data = json.loads(result.stdout)
+        assert data["added"] == []
+        assert data["skipped"] == ["[/bold]"]
+        assert "[/bold]" in data["message"]
+        assert len(data["details"]) == 1
+        assert data["details"][0]["success"] is False
+        assert data["details"][0]["skill_id"] == "[/bold]"
+        assert "[/bold]" in data["details"][0]["message"]
+        assert not list(skills_env.skills_dir.iterdir())
+
+    @pytest.mark.parametrize("interactive", [False, True])
+    def test_rejected_markup_name(
+        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch, interactive
+    ):
+        from skillport.interfaces.cli.commands import add as add_cli_module
+
+        source = tmp_path / "source"
+        bad = _create_skill(source, "bad-skill")
+        (bad / "SKILL.md").write_text(
+            '---\nname: "[/bold]"\ndescription: Plain text\n---\nbody\n', encoding="utf-8"
+        )
+        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
+        args = ["add", str(source)]
+        if not interactive:
+            args.append("--no-keep-structure")
+        result = runner.invoke(
+            app, args, input="1\n" if interactive else None, env={"COLUMNS": "200"}
+        )
+
+        assert result.exit_code == 1, result.output
+        if interactive:
+            assert "Found 1 skill(s): [/bold]" in result.stdout.splitlines()
+        self._assert_rejection(result.stdout, "[/bold]", "frontmatter.name:", "Error:")
+        assert not list(skills_env.skills_dir.iterdir())
+
+    def test_partial_success_preserves_markup_name(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = tmp_path / "source"
+        _create_skill(source, "good-skill")
+        bad = _create_skill(source, "bad-skill")
+        (bad / "SKILL.md").write_text(
+            '---\nname: "[/bold]"\ndescription: Plain text\n---\nbody\n', encoding="utf-8"
+        )
+        result = runner.invoke(
+            app, ["add", str(source), "--no-keep-structure"], env={"COLUMNS": "200"}
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "✓ Added 'good-skill'" in result.stdout
+        self._assert_rejection(result.stdout, "[/bold]", "[/bold]", "Added 1, skipped 1")
+        assert (skills_env.skills_dir / "good-skill" / "SKILL.md").exists()
+        assert {path.name for path in skills_env.skills_dir.iterdir()} == {"good-skill"}
+
+    @pytest.mark.parametrize("entry", ["local", "github", "cancel", "valid"])
+    def test_interactive_multiple_candidates(
+        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch, entry
+    ):
+        from types import SimpleNamespace
+
+        from skillport.interfaces.cli.commands import add as add_cli_module
+
+        source = tmp_path / "source"
+        github = entry == "github"
+        bad = _create_skill(source / "first" if github else source, "bad-skill")
+        _create_skill(source / "second" if github else source, "good-skill")
+        name = "bad-skill" if entry == "valid" else "[/bold]"
+        (bad / "SKILL.md").write_text(
+            f'---\nname: "{name}"\ndescription: Plain text\n---\nbody\n', encoding="utf-8"
+        )
+        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
+        if github:
+            monkeypatch.setattr(
+                add_cli_module,
+                "fetch_github_source_with_info",
+                lambda url, allow_symlinks=False: SimpleNamespace(
+                    extracted_path=source, commit_sha="abc1234"
+                ),
+            )
+            monkeypatch.setattr(
+                add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
+            )
+        args = ["user/repo", "first", "second"] if github else [str(source)]
+        result = runner.invoke(
+            app,
+            ["add", *args],
+            input="3\n" if entry == "cancel" else "1\n",
+            env={"COLUMNS": "200"},
+        )
+
+        assert result.exit_code == 0, result.output
+        lines = result.stdout.splitlines()
+        assert f"Found 2 skill(s): {name}, good-skill" in lines
+        assert f"skills/{name}/, skills/good-skill/" in next(
+            line for line in lines if "Flat" in line
+        )
+        assert f"skills/<ns>/{name}/" in next(line for line in lines if "Namespace" in line)
+        if entry == "cancel":
+            assert any(line.strip() == "Skipped" or line.endswith(": Skipped") for line in lines)
+            assert not list(skills_env.skills_dir.iterdir())
+        else:
+            assert (skills_env.skills_dir / "good-skill" / "SKILL.md").is_file()
+            if entry == "valid":
+                assert (skills_env.skills_dir / "bad-skill" / "SKILL.md").is_file()
+            else:
+                self._assert_rejection(result.stdout, "[/bold]", "[/bold]", "Added 1, skipped 1")
+                assert {path.name for path in skills_env.skills_dir.iterdir()} == {"good-skill"}
+
+    def test_markup_only_in_body(self, skills_env: SkillsEnv, tmp_path: Path):
+        source = tmp_path / "source"
+        _create_skill(source, "good-skill")
+        body = _create_skill(source, "valid-skill") / "SKILL.md"
+        body.write_text(body.read_text(encoding="utf-8") + "\n[/bold]\n", encoding="utf-8")
+
+        result = runner.invoke(app, ["add", str(source), "--no-keep-structure"])
+
+        assert result.exit_code == 0, result.output
+        assert "Added 2 skill(s)" in result.stdout.splitlines()
+        for name in ("good-skill", "valid-skill"):
+            assert (skills_env.skills_dir / name / "SKILL.md").is_file()
 
     @staticmethod
     def _create_frontmatter_xml_skill(root: Path, name: str) -> Path:
@@ -1567,22 +1787,12 @@ class TestAllowXmlTagsCli:
         )
         return skill_dir
 
-    def test_add_help_lists_allow_xml_tags(self, skills_env: SkillsEnv):
-        """add --help documents the --allow-xml-tags option and its danger notice."""
-        result = runner.invoke(app, ["add", "--help"])
+    def test_add_help_omits_removed_option(self, skills_env: SkillsEnv):
+        result = runner.invoke(app, ["add", "--help"], env={"COLUMNS": "120"})
 
-        assert result.exit_code == 0
-        assert "--allow-xml-tags" in result.stdout
-
-        lines = result.stdout.splitlines()
-        start = next(i for i, line in enumerate(lines) if "--allow-xml-tags" in line)
-        option_help = [lines[start]]
-        for line in lines[start + 1 :]:
-            if line.lstrip("│ ").startswith("--"):
-                break
-            option_help.append(line)
-
-        assert "dangerous" in "\n".join(option_help)
+        assert result.exit_code == 0, result.output
+        assert "--allow-long-description" in result.stdout
+        assert "--allow-xml-tags" not in result.stdout
 
     def test_add_without_flag_rejects_xml_tag_skill(self, skills_env: SkillsEnv, tmp_path: Path):
         """Flagless add of a name/description XML tag skill fails and installs nothing."""
@@ -1594,169 +1804,7 @@ class TestAllowXmlTagsCli:
         assert "cannot contain XML tags" in result.stdout
         assert not (skills_env.skills_dir / "<person>").exists()
 
-    def test_add_with_flag_installs_name_and_description_xml_tags(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """--allow-xml-tags installs name/description XML tags and warns for both."""
-        source = self._create_frontmatter_xml_skill(tmp_path / "source", "<person>")
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Added '<person>'" in result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert "frontmatter.description: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-
-    def test_add_with_flag_rejects_invalid_name_char_outside_xml_tag(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """Invalid characters outside the XML tag stay fatal under the flag."""
-        source = tmp_path / "source"
-        skill_dir = source / "my_name<person>"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            '---\nname: "my_name<person>"\ndescription: "Plain text"\n---\nbody',
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 1, result.stdout
-        assert "invalid chars" in result.stdout
-        assert not (skills_env.skills_dir / "my_name<person>").exists()
-
-    @pytest.mark.parametrize(
-        "name",
-        ['<person key="x">', '<person key="\x1b">', '<person key="\x07">'],
-        ids=["attribute", "esc", "bel"],
-    )
-    def test_add_with_flag_json_rejects_invalid_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, name: str
-    ):
-        """Tag-internal invalid name chars stay fatal and are not reported as added."""
-        source = tmp_path / "source"
-        skill_dir = source / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure", "--json"]
-        )
-
-        assert result.exit_code == 1, result.stdout
-        data = json.loads(result.stdout)
-        assert data["added"] == []
-        assert data["details"][0]["success"] is False
-        assert "invalid chars" in data["details"][0]["message"]
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_with_flag_rejects_name_with_path_separator(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A name with path separators is rejected before it can pick a destination."""
-        source = tmp_path / "source"
-        skill_dir = source / "escape>"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            '---\nname: "<person/../../escape>"\ndescription: "Plain text"\n---\nbody',
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 1, result.stdout
-        assert "doesn't match directory" in result.stdout
-        assert not (skills_env.skills_dir.parent / "escape>").exists()
-
-    def test_add_with_flag_installs_and_warns(self, skills_env: SkillsEnv, tmp_path: Path):
-        """--allow-xml-tags installs the skill and reports the XML warning."""
-        source = self._create_frontmatter_xml_skill(tmp_path / "source", "xml-skill")
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Added 'xml-skill'" in result.stdout
-        warning_text = result.stdout.split("⚠", 1)[1]
-        assert "xml-skill:" in warning_text
-        assert "cannot contain XML tags" in warning_text
-        assert (skills_env.skills_dir / "xml-skill" / "SKILL.md").exists()
-
-    def test_add_with_flag_json_reports_warning(self, skills_env: SkillsEnv, tmp_path: Path):
-        """--json carries the demoted XML issue as a per-skill warning."""
-        source = self._create_frontmatter_xml_skill(tmp_path / "source", "xml-skill")
-
-        result = runner.invoke(
-            app,
-            ["add", str(source), "--allow-xml-tags", "--no-keep-structure", "--json"],
-        )
-
-        assert result.exit_code == 0, result.stdout
-        data = json.loads(result.stdout)
-        assert len(data["details"]) == 1
-        detail = data["details"][0]
-        assert detail["success"] is True
-        assert len(detail["warnings"]) == 1
-        warning = detail["warnings"][0]
-        assert warning["severity"] == "warning"
-        assert warning["field"] == "description"
-        assert warning["message"] == "frontmatter.description: cannot contain XML tags"
-
-    def test_add_with_flag_keeps_other_fatal_rejected(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """Other fatal rules stay fatal when --allow-xml-tags is given."""
-        source = tmp_path / "source"
-        skill_dir = source / "mixed-skill"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            '---\nname: mixed-skill\ndescription: "Use <person>"\nbogus-field: value\n---\nbody',
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(
-            app, ["add", str(skill_dir), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 1, result.stdout
-        assert "unexpected field" in result.stdout
-        assert not (skills_env.skills_dir / "mixed-skill").exists()
-
-    def test_flag_is_not_persisted_between_invocations(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A flagged add does not weaken the next flagless add."""
-        first_source = self._create_frontmatter_xml_skill(tmp_path / "first", "first-xml-skill")
-        second_source = self._create_frontmatter_xml_skill(
-            tmp_path / "second", "second-xml-skill"
-        )
-
-        first = runner.invoke(
-            app, ["add", str(first_source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-        assert first.exit_code == 0, first.stdout
-
-        second = runner.invoke(app, ["add", str(second_source), "--no-keep-structure"])
-
-        assert second.exit_code == 1, second.stdout
-        assert "cannot contain XML tags" in second.stdout
-        assert (skills_env.skills_dir / "first-xml-skill" / "SKILL.md").exists()
-        assert not (skills_env.skills_dir / "second-xml-skill").exists()
-
-    def test_add_body_only_xml_without_flag_installs(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
+    def test_add_body_only_xml_without_flag_installs(self, skills_env: SkillsEnv, tmp_path: Path):
         """XML tags outside the frontmatter are not XML tag violations."""
         source = self._create_body_xml_skill(tmp_path / "source", "body-skill")
 
@@ -1764,37 +1812,6 @@ class TestAllowXmlTagsCli:
 
         assert result.exit_code == 0, result.stdout
         assert (skills_env.skills_dir / "body-skill" / "SKILL.md").exists()
-
-    def test_add_body_only_xml_with_flag_has_no_xml_warning(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A body-only XML tag produces no warning even with the flag."""
-        source = self._create_body_xml_skill(tmp_path / "source", "body-skill")
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "cannot contain XML tags" not in result.stdout
-        assert (skills_env.skills_dir / "body-skill" / "SKILL.md").exists()
-
-    def test_validate_reports_xml_fatal_after_flagged_add(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """validate always reports the name/description XML tag violation as fatal."""
-        source = self._create_frontmatter_xml_skill(tmp_path / "source", "<person>")
-        added = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-        assert added.exit_code == 0, added.stdout
-
-        result = runner.invoke(app, ["validate"])
-
-        assert result.exit_code == 1, result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert "frontmatter.description: cannot contain XML tags" in result.stdout
-        assert "fatal" in result.stdout.lower()
 
     def test_validate_body_only_xml_is_not_fatal(self, skills_env: SkillsEnv, tmp_path: Path):
         """validate does not report body-only XML tags as fatal."""
@@ -1806,395 +1823,6 @@ class TestAllowXmlTagsCli:
 
         assert result.exit_code == 0, result.stdout
         assert "cannot contain XML tags" not in result.stdout
-
-    def test_add_with_flag_propagates_to_nested_zip(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """The flag reaches the recursive add_skill call for nested ZIP files."""
-        import zipfile
-
-        source = tmp_path / "bundle"
-        source.mkdir()
-        with zipfile.ZipFile(source / "inner.zip", "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                '---\nname: inner-skill\ndescription: "Use <person>"\n---\nbody',
-            )
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"]
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Added 'inner-skill'" in result.stdout
-        assert "cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "inner-skill" / "SKILL.md").exists()
-
-    def test_add_with_flag_installs_tag_name_from_nested_zip(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A bare tag name from a nested ZIP is installed with warnings."""
-        import zipfile
-
-        source = tmp_path / "bundle"
-        source.mkdir()
-        with zipfile.ZipFile(source / "inner.zip", "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                '---\nname: "<person>"\ndescription: "Use <person>"\n---\nbody',
-            )
-
-        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"])
-
-        assert result.exit_code == 0, result.stdout
-        assert "Added '<person>'" in result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert "frontmatter.description: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-
-    def test_add_with_flag_rejects_invalid_tag_name_from_nested_zip(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A rejected tag name from a nested ZIP is not reported as added."""
-        import zipfile
-
-        name = '<person key="x">'
-        source = tmp_path / "bundle"
-        source.mkdir()
-        with zipfile.ZipFile(source / "inner.zip", "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            )
-
-        result = runner.invoke(
-            app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure", "--json"]
-        )
-
-        assert result.exit_code == 1, result.stdout
-        data = json.loads(result.stdout)
-        assert data["added"] == []
-        assert data["details"][0]["success"] is False
-        assert "invalid chars" in data["details"][0]["message"]
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_github_multi_path_with_flag_propagates(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The flag reaches the add_skill call for GitHub multi-path sources."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        prepared = tmp_path / "gh-tree"
-        skill_dir = prepared / "path-a" / "gh-xml-skill"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            '---\nname: gh-xml-skill\ndescription: "Use <person>"\n---\nbody',
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-
-        result = runner.invoke(
-            app,
-            ["add", "user/repo", "path-a", "--allow-xml-tags", "--no-keep-structure", "--yes"],
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Added 'gh-xml-skill'" in result.stdout
-        assert "cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "gh-xml-skill" / "SKILL.md").exists()
-
-    def test_add_github_multi_path_with_flag_installs_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """A bare tag name is installed with warnings through the multi-path route."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        prepared = tmp_path / "gh-tree"
-        skill_dir = prepared / "path-a" / "<person>"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            '---\nname: "<person>"\ndescription: "Use <person>"\n---\nbody',
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-
-        result = runner.invoke(
-            app,
-            ["add", "user/repo", "path-a", "--allow-xml-tags", "--no-keep-structure", "--yes"],
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Added '<person>'" in result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-
-    def test_add_github_multi_path_with_flag_rejects_invalid_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """A rejected tag name is not aggregated into the added IDs."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        prepared = tmp_path / "gh-tree"
-        name = '<person key="x">'
-        skill_dir = prepared / "path-a" / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-
-        result = runner.invoke(
-            app,
-            [
-                "add",
-                "user/repo",
-                "path-a",
-                "--allow-xml-tags",
-                "--no-keep-structure",
-                "--yes",
-                "--json",
-            ],
-        )
-
-        assert result.exit_code == 1, result.stdout
-        data = json.loads(result.stdout)
-        assert data["added"] == []
-        assert data["details"][0]["success"] is False
-        assert "invalid chars" in data["details"][0]["message"]
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_with_flag_rejects_tag_name_with_trailing_hyphen(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A tag name ending with a hyphen stays fatal under --allow-xml-tags."""
-        name = "<person->"
-        source = tmp_path / "source"
-        skill_dir = source / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"])
-
-        assert result.exit_code == 1, result.stdout
-        assert "start or end with hyphen" in " ".join(result.stdout.split())
-        assert "✓ Added" not in result.stdout
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_with_flag_json_rejects_tag_name_with_trailing_hyphen(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """The rejected tag name ending with a hyphen is not in the added IDs."""
-        name = "<person->"
-        source = tmp_path / "source"
-        skill_dir = source / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(
-            app,
-            ["add", str(source), "--allow-xml-tags", "--no-keep-structure", "--json"],
-        )
-
-        assert result.exit_code == 1, result.stdout
-        data = json.loads(result.stdout)
-        assert data["added"] == []
-        assert data["details"][0]["success"] is False
-        assert "start or end with hyphen" in data["details"][0]["message"]
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_with_flag_rejects_tag_name_trailing_hyphen_from_nested_zip(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A rejected trailing-hyphen tag name from a nested ZIP is not added."""
-        import zipfile
-
-        name = "<person->"
-        source = tmp_path / "bundle"
-        source.mkdir()
-        with zipfile.ZipFile(source / "inner.zip", "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            )
-
-        result = runner.invoke(
-            app,
-            ["add", str(source), "--allow-xml-tags", "--no-keep-structure", "--json"],
-        )
-
-        assert result.exit_code == 1, result.stdout
-        data = json.loads(result.stdout)
-        assert data["added"] == []
-        assert data["details"][0]["success"] is False
-        assert "start or end with hyphen" in data["details"][0]["message"]
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_github_multi_path_with_flag_rejects_tag_name_trailing_hyphen(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """A rejected trailing-hyphen tag name is not aggregated into added IDs."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        name = "<person->"
-        prepared = tmp_path / "gh-tree"
-        skill_dir = prepared / "path-a" / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-
-        result = runner.invoke(
-            app,
-            [
-                "add",
-                "user/repo",
-                "path-a",
-                "--allow-xml-tags",
-                "--no-keep-structure",
-                "--yes",
-                "--json",
-            ],
-        )
-
-        assert result.exit_code == 1, result.stdout
-        data = json.loads(result.stdout)
-        assert data["added"] == []
-        assert data["details"][0]["success"] is False
-        assert "start or end with hyphen" in data["details"][0]["message"]
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_human_output_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """A rejected ESC-bearing name is displayed with visible escapes, not raw."""
-        name = "<person\x1b>"
-        source = tmp_path / "source"
-        skill_dir = source / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-
-        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"])
-
-        assert result.exit_code == 1, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        assert "invalid chars" in " ".join(result.stdout.split())
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_github_multi_path_human_output_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The multi-path human output escapes a control character in the name."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        name = "<person\x1b>"
-        prepared = tmp_path / "gh-tree"
-        skill_dir = prepared / "path-a" / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-
-        result = runner.invoke(
-            app,
-            ["add", "user/repo", "path-a", "--allow-xml-tags", "--no-keep-structure", "--yes"],
-        )
-
-        assert result.exit_code == 1, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_nested_zip_human_output_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path
-    ):
-        """The nested-ZIP human output escapes a control character in the name."""
-        import zipfile
-
-        name = "<person\x1b>"
-        source = tmp_path / "bundle"
-        source.mkdir()
-        with zipfile.ZipFile(source / "inner.zip", "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            )
-
-        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags", "--no-keep-structure"])
-
-        assert result.exit_code == 1, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        assert not (skills_env.skills_dir / name).exists()
 
     def test_add_json_preserves_control_char_name_values(
         self, skills_env: SkillsEnv, tmp_path: Path
@@ -2211,7 +1839,7 @@ class TestAllowXmlTagsCli:
 
         result = runner.invoke(
             app,
-            ["add", str(source), "--allow-xml-tags", "--no-keep-structure", "--json"],
+            ["add", str(source), "--no-keep-structure", "--json"],
         )
 
         assert result.exit_code == 1, result.stdout
@@ -2224,255 +1852,16 @@ class TestAllowXmlTagsCli:
         assert name in detail["message"]
         assert not (skills_env.skills_dir / name).exists()
 
-    def test_add_interactive_prompt_shows_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The interactive prompt shows a normal tag name and installs it with a warning."""
-        from skillport.interfaces.cli.commands import add as add_cli_module
+    def test_validate_reports_xml_fatal(self, skills_env: SkillsEnv):
+        """validate always reports the name/description XML tag violation as fatal."""
+        self._create_frontmatter_xml_skill(skills_env.skills_dir, "<person>")
 
-        source = self._create_frontmatter_xml_skill(tmp_path / "source", "<person>")
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags"], input="1\n")
-
-        assert result.exit_code == 0, result.stdout
-        assert "Found 1 skill(s): <person>" in result.stdout
-        assert "Added '<person>'" in result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-
-    def test_add_interactive_prompt_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The interactive prompt escapes a control character in the name."""
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        name = "<person\x1b>"
-        source = tmp_path / "source"
-        skill_dir = source / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(app, ["add", str(source), "--allow-xml-tags"], input="1\n")
+        result = runner.invoke(app, ["validate"])
 
         assert result.exit_code == 1, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        prompt_area = result.stdout.split("Where to add?", 1)[0]
-        assert "<person\\x1b>" in prompt_area
-        assert "invalid chars" in " ".join(result.stdout.split())
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_url_interactive_prompt_shows_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The URL flow shows a normal tag name in the prompt and installs it."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        prepared = tmp_path / "gh-tree"
-        skill_dir = prepared / "<person>"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            '---\nname: "<person>"\ndescription: "Use <person>"\n---\nbody',
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(
-            app, ["add", "https://github.com/user/repo", "--allow-xml-tags"], input="1\n"
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Found 1 skill(s): <person>" in result.stdout
-        assert "Added '<person>'" in result.stdout
         assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-
-    def test_add_url_interactive_prompt_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The URL flow escapes a control character in the prompt and skips the skill."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        name = "<person\x1b>"
-        prepared = tmp_path / "gh-tree"
-        skill_dir = prepared / name
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(
-            app, ["add", "https://github.com/user/repo", "--allow-xml-tags"], input="1\n"
-        )
-
-        assert result.exit_code == 1, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        prompt_area = result.stdout.split("Where to add?", 1)[0]
-        assert "<person\\x1b>" in prompt_area
-        assert "invalid chars" in " ".join(result.stdout.split())
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_zip_interactive_prompt_shows_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The direct ZIP flow shows a normal tag name in the prompt and installs it."""
-        import zipfile
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        zip_path = tmp_path / "tag.zip"
-        with zipfile.ZipFile(zip_path, "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                '---\nname: "<person>"\ndescription: "Use <person>"\n---\nbody',
-            )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(app, ["add", str(zip_path), "--allow-xml-tags"], input="1\n")
-
-        assert result.exit_code == 0, result.stdout
-        assert "Found 1 skill(s): <person>" in result.stdout
-        assert "Added '<person>'" in result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-
-    def test_add_zip_interactive_prompt_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The direct ZIP flow escapes a control character in the prompt and skips the skill."""
-        import zipfile
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        name = "<person\x1b>"
-        zip_path = tmp_path / "tag.zip"
-        with zipfile.ZipFile(zip_path, "w") as archive:
-            archive.writestr(
-                "SKILL.md",
-                f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(app, ["add", str(zip_path), "--allow-xml-tags"], input="1\n")
-
-        assert result.exit_code == 1, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        prompt_area = result.stdout.split("Where to add?", 1)[0]
-        assert "<person\\x1b>" in prompt_area
-        assert "invalid chars" in " ".join(result.stdout.split())
-        assert not (skills_env.skills_dir / name).exists()
-
-    def test_add_github_multi_path_interactive_prompt_shows_tag_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The multi-path prompt lists a normal tag name and installs it with a warning."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        prepared = tmp_path / "gh-tree"
-        tag_dir = prepared / "path-a" / "<person>"
-        tag_dir.mkdir(parents=True)
-        (tag_dir / "SKILL.md").write_text(
-            '---\nname: "<person>"\ndescription: "Use <person>"\n---\nbody',
-            encoding="utf-8",
-        )
-        _create_skill(prepared / "path-b", "plain-skill")
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(
-            app,
-            ["add", "user/repo", "path-a", "path-b", "--allow-xml-tags"],
-            input="1\n",
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "Found 2 skill(s): <person>, plain-skill" in result.stdout
-        assert "Added '<person>'" in result.stdout
-        assert "Added 'plain-skill'" in result.stdout
-        assert "frontmatter.name: cannot contain XML tags" in result.stdout
-        assert (skills_env.skills_dir / "<person>" / "SKILL.md").exists()
-        assert (skills_env.skills_dir / "plain-skill" / "SKILL.md").exists()
-
-    def test_add_github_multi_path_interactive_prompt_escapes_control_char_name(
-        self, skills_env: SkillsEnv, tmp_path: Path, monkeypatch
-    ):
-        """The multi-path prompt escapes a control character and skips the rejected skill."""
-        from types import SimpleNamespace
-
-        from skillport.interfaces.cli.commands import add as add_cli_module
-
-        name = "<person\x1b>"
-        prepared = tmp_path / "gh-tree"
-        tag_dir = prepared / "path-a" / name
-        tag_dir.mkdir(parents=True)
-        (tag_dir / "SKILL.md").write_text(
-            f"---\nname: {json.dumps(name)}\ndescription: Plain text\n---\nbody",
-            encoding="utf-8",
-        )
-        _create_skill(prepared / "path-b", "plain-skill")
-        monkeypatch.setattr(
-            add_cli_module,
-            "fetch_github_source_with_info",
-            lambda url, allow_symlinks=False: SimpleNamespace(
-                extracted_path=prepared, commit_sha="abc1234"
-            ),
-        )
-        monkeypatch.setattr(
-            add_cli_module, "get_default_branch", lambda owner, repo, auth=None: "main"
-        )
-        monkeypatch.setattr(add_cli_module, "is_interactive", lambda: True)
-
-        result = runner.invoke(
-            app,
-            ["add", "user/repo", "path-a", "path-b", "--allow-xml-tags"],
-            input="1\n",
-        )
-
-        assert result.exit_code == 0, result.stdout
-        assert "\x1b" not in result.stdout
-        assert "\\x1b" in result.stdout
-        prompt_area = result.stdout.split("Where to add?", 1)[0]
-        assert "<person\\x1b>, plain-skill" in prompt_area
-        assert (skills_env.skills_dir / "plain-skill" / "SKILL.md").exists()
-        assert not (skills_env.skills_dir / name).exists()
+        assert "frontmatter.description: cannot contain XML tags" in result.stdout
+        assert "fatal" in result.stdout.lower()
 
 
 class TestFrontmatterKeyFatalCli:

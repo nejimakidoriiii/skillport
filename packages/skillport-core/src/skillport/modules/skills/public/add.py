@@ -59,7 +59,6 @@ class AddContext:
     namespace: str | None
     name: str | None
     allow_symlinks: bool = False
-    allow_xml_tags: bool = False
     allow_long_description: bool = False
     # Accumulated results
     details: list[AddResultItem] = field(default_factory=list)
@@ -296,7 +295,6 @@ def _process_directory_skills(
         namespace_override=namespace_override,
         rename_single_to=ctx.name,
         allow_symlinks=ctx.allow_symlinks,
-        allow_xml_tags=ctx.allow_xml_tags,
         allow_long_description=ctx.allow_long_description,
     )
 
@@ -351,7 +349,6 @@ def _process_nested_zips(ctx: AddContext) -> None:
                 namespace=ctx.namespace,
                 keep_structure=ctx.namespace is not None,
                 allow_symlinks=ctx.allow_symlinks,
-                allow_xml_tags=ctx.allow_xml_tags,
                 allow_long_description=ctx.allow_long_description,
             )
         except SymlinkPathError as exc:
@@ -515,7 +512,6 @@ def add_skill(
     pre_fetched_dir: Path | None = None,
     pre_fetched_commit_sha: str = "",
     allow_symlinks: bool = False,
-    allow_xml_tags: bool = False,
     allow_long_description: bool = False,
     cleanup_pre_fetched_dir: bool = True,
 ) -> AddResult:
@@ -611,7 +607,6 @@ def add_skill(
             namespace=namespace,
             name=name,
             allow_symlinks=allow_symlinks,
-            allow_xml_tags=allow_xml_tags,
             allow_long_description=allow_long_description,
         )
 

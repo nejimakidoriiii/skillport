@@ -831,14 +831,12 @@ def copy_skill_dir(source: Path, dest: Path, *, allow_symlinks: bool = False) ->
 
 
 def _validate_skill_file(
-    skill_dir: Path, *, allow_xml_tags: bool = False, allow_long_description: bool = False
+    skill_dir: Path, *, allow_long_description: bool = False
 ) -> list[ValidationIssue]:
     """Validate SKILL.md and return its non-fatal warnings.
 
     Args:
         skill_dir: Directory containing the SKILL.md to validate.
-        allow_xml_tags: If True, XML tag violations in name/description are
-            demoted to warnings instead of blocking the add.
         allow_long_description: If True, skip the description length check.
 
     Raises:
@@ -879,7 +877,6 @@ def _validate_skill_file(
         },
         strict=True,
         meta=meta,
-        allow_xml_tags=allow_xml_tags,
         allow_long_description=allow_long_description,
     )
     # strict=True keeps fatal and warning issues; only fatal blocks the add
@@ -933,7 +930,6 @@ def add_local(
     namespace_override: str | None = None,
     rename_single_to: str | None = None,
     allow_symlinks: bool = False,
-    allow_xml_tags: bool = False,
     allow_long_description: bool = False,
 ) -> list[AddResultItem]:
     target_root = config.skills_dir
@@ -967,7 +963,6 @@ def add_local(
             snapshot = snapshot_skill_dir(skill.source_path, allow_symlinks=allow_symlinks)
             warnings = _validate_skill_file(
                 snapshot,
-                allow_xml_tags=allow_xml_tags,
                 allow_long_description=allow_long_description,
             )
 
