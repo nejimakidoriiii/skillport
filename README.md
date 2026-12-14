@@ -1,5 +1,12 @@
 > [!IMPORTANT]  
 > **This is a personal fork of [gotalab/skillport](https://github.com/gotalab/skillport)** with custom modifications for personal use.
+> 
+> All the code from the original project was written by generative AI using [TAKT](https://github.com/nrslib/takt).
+> 
+> <p align="center">
+>   <img src="https://raw.githubusercontent.com/nejimakidoriiii/skillport/refs/heads/asset/powered-by.svg" alt="powered by" height="60"><br>
+>   <a href="https://github.com/nrslib/takt"><img src="https://raw.githubusercontent.com/nejimakidoriiii/skillport/refs/heads/asset/takt-logo.svg" alt="TAKT" height="80"></a>
+> </p>
 
 # ⚓ SkillPort
 
